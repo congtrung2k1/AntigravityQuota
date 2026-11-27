@@ -1,14 +1,68 @@
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
 import {logger} from '../utils/logger';
 
+export interface process_candidate {
+	pid: number;
+	extension_port: number;
+	csrf_token: string;
+	is_hub?: boolean;
+}
+
+/**
+ * Read CSRF token from the hub daemon file (~/.gemini/antigravity/daemon/hub_<port>.json)
+ * if the file's pid matches the target process pid.
+ */
+export function read_hub_csrf_token(pid: number, port: string | number, home: string = os.homedir()): string | null {
+	const file = path.join(home, '.gemini', 'antigravity', 'daemon', `hub_${port}.json`);
+	if (!fs.existsSync(file)) {
+		return null;
+	}
+	try {
+		const data = JSON.parse(fs.readFileSync(file, 'utf8'));
+		// pid must match: guards against a stale file left by a previous hub on the same port
+		if (data?.pid !== pid) {
+			logger.warn('CsrfToken', `PID ${pid}: ${file} belongs to PID ${data?.pid}, ignoring`);
+		} else if (typeof data.csrfToken !== 'string' || !/^[a-zA-Z0-9-]+$/.test(data.csrfToken)) {
+			logger.warn('CsrfToken', `PID ${pid}: ${file} has no valid csrfToken`);
+		} else {
+			logger.info('CsrfToken', `PID ${pid}: token taken from hub file ${file}`);
+			return data.csrfToken;
+		}
+	} catch (e: any) {
+		logger.warn('CsrfToken', `PID ${pid}: cannot read ${file}: ${e.message}`);
+	}
+	return null;
+}
+
+/**
+ * Resolve CSRF token from the command line (legacy), else from the hub's daemon file
+ * (~/.gemini/antigravity/daemon/hub_<hub-port>.json, agy hub 2.34+).
+ */
+export function resolve_csrf_token(pid: number, command_line: string, home: string = os.homedir()): string | null {
+	const cli = command_line.match(/--csrf_token[=\s]+([a-zA-Z0-9-]+)/i);
+	if (cli?.[1]) {
+		logger.info('CsrfToken', `PID ${pid}: token taken from command line`);
+		return cli[1];
+	}
+	const hub_port = command_line.match(/--hub-port[=\s]+(\d+)/i)?.[1];
+	if (!hub_port) {
+		return null;
+	}
+	return read_hub_csrf_token(pid, hub_port, home);
+}
+
 export interface platform_strategy {
-	get_process_list_command(process_name: string): string;
-	parse_process_info(stdout: string): Array<{pid: number; extension_port: number; csrf_token: string}>;
+	get_process_list_command(process_name: string | string[]): string;
+	parse_process_info(stdout: string): process_candidate[];
 	get_port_list_command(pid: number): string;
 	parse_listening_ports(stdout: string, pid: number): number[];
 	get_error_messages(): {process_not_found: string; command_not_available: string; requirements: string[]};
 }
 
 export class WindowsStrategy implements platform_strategy {
+	home_dir: string = os.homedir();
 	private use_powershell: boolean = true;
 
 	set_use_powershell(use: boolean) {
@@ -21,18 +75,23 @@ export class WindowsStrategy implements platform_strategy {
 
 	/**
 	 * Determine if a command line belongs to an Antigravity process.
-	 * Checks for --app_data_dir antigravity parameter or antigravity in the path.
+	 * Checks for --app_data_dir parameter, antigravity in the path, or agy --hub.
 	 */
 	private is_antigravity_process(command_line: string): boolean {
 		const lower_cmd = command_line.toLowerCase();
 
-		if (/--app_data_dir\s+antigravity\b/i.test(command_line)) {
+		if (/--app_data_dir[=\s]+[^\s]*antigravity/i.test(command_line)) {
 			logger.debug('WindowsStrategy', `Process identified as Antigravity (--app_data_dir match)`);
 			return true;
 		}
 
-		if (lower_cmd.includes('\\antigravity\\') || lower_cmd.includes('/antigravity/')) {
+		if (lower_cmd.includes('antigravity')) {
 			logger.debug('WindowsStrategy', `Process identified as Antigravity (path match)`);
+			return true;
+		}
+
+		if (lower_cmd.includes('agy') && lower_cmd.includes('--hub')) {
+			logger.debug('WindowsStrategy', `Process identified as Antigravity (agy --hub match)`);
 			return true;
 		}
 
@@ -40,48 +99,48 @@ export class WindowsStrategy implements platform_strategy {
 		return false;
 	}
 
-	get_process_list_command(process_name: string): string {
-		const base_name = process_name.replace(/\.exe$/i, '');
+	get_process_list_command(process_name: string | string[]): string {
+		const names = Array.isArray(process_name) ? process_name : [process_name];
+		const filter = names.map(n => `name='${n.replace(/\.exe$/i, '')}.exe'`).join(' or ');
+
 		if (this.use_powershell) {
-			return `powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \\"name like '${base_name}%'\\" | Select-Object ProcessId,CommandLine | ConvertTo-Json"`;
+			return `powershell -NoProfile -Command "Get-CimInstance Win32_Process -Filter \\"${filter}\\" | Select-Object ProcessId,CommandLine | ConvertTo-Json"`;
 		}
-		return `wmic process where "name like '${base_name}%'" get ProcessId,CommandLine /format:list`;
+		return `wmic process where "${filter}" get ProcessId,CommandLine /format:list`;
 	}
 
-	parse_process_info(stdout: string): Array<{pid: number; extension_port: number; csrf_token: string}> {
+	parse_process_info(stdout: string): process_candidate[] {
 		logger.debug('WindowsStrategy', `Parsing process info (using PowerShell: ${this.use_powershell})`);
 
-		const candidates: Array<{pid: number; extension_port: number; csrf_token: string}> = [];
+		const candidates: process_candidate[] = [];
+		const trimmed = stdout.trim();
+		if (!trimmed) {
+			return candidates;
+		}
 
-		if (this.use_powershell || stdout.trim().startsWith('{') || stdout.trim().startsWith('[')) {
+		if (this.use_powershell || trimmed.startsWith('{') || trimmed.startsWith('[')) {
 			logger.debug('WindowsStrategy', `Detected JSON output, parsing...`);
 
 			try {
-				let data = JSON.parse(stdout.trim());
+				const data = JSON.parse(trimmed);
 				const items = Array.isArray(data) ? data : [data];
 
 				logger.debug('WindowsStrategy', `JSON is an array with ${items.length} element(s)`);
 
 				const antigravity_processes = items.filter((item: any) => item && item.ProcessId && item.CommandLine && this.is_antigravity_process(item.CommandLine));
 
-				logger.info('WindowsStrategy', `Found ${items.length} language_server process(es), ${antigravity_processes.length} belong to Antigravity`);
+				logger.info('WindowsStrategy', `Found ${items.length} process(es), ${antigravity_processes.length} belong to Antigravity`);
 
 				for (const item of antigravity_processes) {
 					const command_line = item.CommandLine || '';
 					const pid = item.ProcessId;
-					const port_match = command_line.match(/--extension_server_port[=\s]+(\d+)/);
-					const token_match = command_line.match(/--csrf_token[=\s]+([a-f0-9\-]+)/i);
-
-					if (!token_match || !token_match[1]) {
-						logger.warn('WindowsStrategy', `PID ${pid} has no CSRF token, skipping`);
-						continue;
-					}
-
+					const port_match = command_line.match(/--(?:extension_server_port|hub-port)[=\s]+(\d+)/i);
+					const csrf_token = resolve_csrf_token(pid, command_line, this.home_dir) || '';
 					const extension_port = port_match && port_match[1] ? parseInt(port_match[1], 10) : 0;
-					const csrf_token = token_match[1];
+					const is_hub = /(?:^|\s)--hub(?:\s|=|$)/i.test(command_line) || /--subclient_type[=\s]+hub\b/i.test(command_line);
 
-					logger.debug('WindowsStrategy', `Extracted: PID=${pid}, extension_port=${extension_port}, csrf_token=${csrf_token.substring(0, 8)}...`);
-					candidates.push({pid, extension_port, csrf_token});
+					logger.debug('WindowsStrategy', `Extracted: PID=${pid}, extension_port=${extension_port}, is_hub=${is_hub}, csrf_token=${csrf_token ? csrf_token.substring(0, 8) + '...' : '(pending)'}`);
+					candidates.push({pid, extension_port, csrf_token, is_hub});
 				}
 			} catch (e: any) {
 				logger.error('WindowsStrategy', `JSON parse error: ${e.message}`);
@@ -109,20 +168,14 @@ export class WindowsStrategy implements platform_strategy {
 				continue;
 			}
 
-			const port_match = command_line.match(/--extension_server_port[=\s]+(\d+)/);
-			const token_match = command_line.match(/--csrf_token[=\s]+([a-f0-9\-]+)/i);
-
-			if (!token_match || !token_match[1]) {
-				logger.debug('WindowsStrategy', `WMIC: PID ${pid_match[1]} has no CSRF token, skipping`);
-				continue;
-			}
-
 			const pid = parseInt(pid_match[1], 10);
+			const port_match = command_line.match(/--(?:extension_server_port|hub-port)[=\s]+(\d+)/i);
+			const csrf_token = resolve_csrf_token(pid, command_line, this.home_dir) || '';
 			const extension_port = port_match && port_match[1] ? parseInt(port_match[1], 10) : 0;
-			const csrf_token = token_match[1];
+			const is_hub = /(?:^|\s)--hub(?:\s|=|$)/i.test(command_line) || /--subclient_type[=\s]+hub\b/i.test(command_line);
 
-			logger.debug('WindowsStrategy', `WMIC: Found candidate PID=${pid}, extension_port=${extension_port}`);
-			candidates.push({pid, extension_port, csrf_token});
+			logger.debug('WindowsStrategy', `WMIC: Found candidate PID=${pid}, extension_port=${extension_port}, is_hub=${is_hub}`);
+			candidates.push({pid, extension_port, csrf_token, is_hub});
 		}
 
 		if (candidates.length === 0) {
@@ -135,7 +188,7 @@ export class WindowsStrategy implements platform_strategy {
 
 	get_port_list_command(pid: number): string {
 		if (this.use_powershell) {
-			return `powershell -NoProfile -Command "Get-NetTCPConnection -OwningProcess ${pid} -State Listen | Select-Object -ExpandProperty LocalPort | ConvertTo-Json"`;
+			return `powershell -NoProfile -Command "Get-NetTCPConnection -OwningProcess ${pid} | Where-Object { $_.State -eq 'Listen' -or ($_.State -eq 0 -and $_.LocalAddress -eq '127.0.0.1') } | Select-Object -ExpandProperty LocalPort | ConvertTo-Json"`;
 		}
 		return `netstat -ano | findstr "${pid}"`;
 	}
@@ -191,33 +244,42 @@ export class WindowsStrategy implements platform_strategy {
 }
 
 export class UnixStrategy implements platform_strategy {
+	home_dir: string = os.homedir();
 	private platform: string;
 	constructor(platform: string) {
 		this.platform = platform;
 	}
 
-	get_process_list_command(process_name: string): string {
+	get_process_list_command(process_name: string | string[]): string {
+		const names = Array.isArray(process_name) ? process_name : [process_name];
+		const pattern = names.length > 1 ? `(${names.join('|')})` : names[0];
+
 		// LC_ALL=C avoids pgrep aborting on invalid UTF-8 in unrelated process args (macOS Sequoia+).
 		if (this.platform === 'darwin') {
-			return `LC_ALL=C pgrep -fl ${process_name}`;
+			return `LC_ALL=C pgrep -fl "${pattern}"`;
 		}
-		return `LC_ALL=C pgrep -af ${process_name}`;
+		return `LC_ALL=C pgrep -af "${pattern}"`;
 	}
 
 	/**
 	 * Determine if a command line belongs to an Antigravity process.
-	 * Checks for --app_data_dir antigravity parameter or antigravity in the path.
+	 * Checks for --app_data_dir parameter, antigravity in the path, or agy --hub.
 	 */
 	private is_antigravity_process(command_line: string): boolean {
 		const lower_cmd = command_line.toLowerCase();
 
-		if (/--app_data_dir\s+antigravity\b/i.test(command_line)) {
+		if (/--app_data_dir[=\s]+[^\s]*antigravity/i.test(command_line)) {
 			logger.debug('UnixStrategy', `Process identified as Antigravity (--app_data_dir match)`);
 			return true;
 		}
 
-		if (lower_cmd.includes('\\antigravity\\') || lower_cmd.includes('/antigravity/')) {
+		if (lower_cmd.includes('antigravity')) {
 			logger.debug('UnixStrategy', `Process identified as Antigravity (path match)`);
+			return true;
+		}
+
+		if (lower_cmd.includes('agy') && lower_cmd.includes('--hub')) {
+			logger.debug('UnixStrategy', `Process identified as Antigravity (agy --hub match)`);
 			return true;
 		}
 
@@ -225,9 +287,9 @@ export class UnixStrategy implements platform_strategy {
 		return false;
 	}
 
-	parse_process_info(stdout: string): Array<{pid: number; extension_port: number; csrf_token: string}> {
+	parse_process_info(stdout: string): process_candidate[] {
 		const lines = stdout.split('\n').filter(line => line.trim().length > 0);
-		const candidates: Array<{pid: number; extension_port: number; csrf_token: string}> = [];
+		const candidates: process_candidate[] = [];
 
 		for (const line of lines) {
 			const parts = line.trim().split(/\s+/);
@@ -241,18 +303,14 @@ export class UnixStrategy implements platform_strategy {
 				continue;
 			}
 
-			const port_match = cmd.match(/--extension_server_port[=\s]+(\d+)/);
-			const token_match = cmd.match(/--csrf_token[=\s]+([a-zA-Z0-9\-]+)/);
-
-			if (!token_match?.[1]) {
-				logger.debug('UnixStrategy', `PID ${pid} has no CSRF token, skipping`);
-				continue;
-			}
+			const port_match = cmd.match(/--(?:extension_server_port|hub-port)[=\s]+(\d+)/i);
+			const csrf_token = resolve_csrf_token(pid, cmd, this.home_dir) || '';
 
 			candidates.push({
 				pid,
 				extension_port: port_match ? parseInt(port_match[1], 10) : 0,
-				csrf_token: token_match[1],
+				csrf_token,
+				is_hub: /(?:^|\s)--hub(?:\s|=|$)/i.test(cmd) || /--subclient_type[=\s]+hub\b/i.test(cmd),
 			});
 		}
 

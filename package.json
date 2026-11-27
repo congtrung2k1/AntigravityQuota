@@ -2,7 +2,7 @@
 	"name": "agy-quota",
 	"displayName": "Agy Quota (AGQ)",
 	"description": "VS Code extension for the Antigravity IDE to monitor the usage of the models",
-	"version": "0.0.1",
+	"version": "0.0.2",
 	"publisher": "trungtc",
 	"icon": "assets/AntiGravityQuota.png",
 	"engines": {

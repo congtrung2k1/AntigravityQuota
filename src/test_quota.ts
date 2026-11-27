@@ -75,6 +75,7 @@ async function run() {
 	console.log('--- Detecting Language Server Connection ---');
 	let port = 0;
 	let token = '';
+	let useTls = false;
 
 	const finder = new ProcessFinder();
 	const processInfo = await finder.detect_process_info(1);
@@ -82,7 +83,8 @@ async function run() {
 	if (processInfo) {
 		port = processInfo.connect_port;
 		token = processInfo.csrf_token;
-		console.log(`Detected via ProcessFinder: Port ${port}, Token: ${token.substring(0, 8)}...`);
+		useTls = processInfo.use_tls;
+		console.log(`Detected via ProcessFinder: Port ${port} (TLS: ${useTls}), Token: ${token.substring(0, 8)}...`);
 	} else {
 		console.log('ProcessFinder could not auto-detect the running language server process.');
 		if (process.env.ANTIGRAVITY_LS_ADDRESS && process.env.ANTIGRAVITY_CSRF_TOKEN) {
@@ -101,7 +103,7 @@ async function run() {
 	// 5. Test Live Fetching & Formatting
 	console.log('\n--- Fetching Live Quota Summary from Language Server ---');
 	const manager = new QuotaManager();
-	manager.init(port, token);
+	manager.init(port, token, useTls);
 
 	try {
 		const liveData = await manager.fetch_quota_summary();

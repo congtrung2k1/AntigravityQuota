@@ -3,6 +3,7 @@
  */
 
 import * as http from 'http';
+import * as https from 'https';
 import {quota_snapshot, model_quota_info, prompt_credits_info, server_user_status_response, RetrieveUserQuotaSummaryResponse} from '../utils/types';
 import {logger} from '../utils/logger';
 
@@ -11,6 +12,7 @@ export const RECONNECT_REQUIRED = 'RECONNECT_REQUIRED';
 export class QuotaManager {
 	private port: number = 0;
 	private csrf_token: string = '';
+	private use_tls: boolean = false;
 
 	private update_callback?: (snapshot: quota_snapshot) => void;
 	private error_callback?: (error: Error) => void;
@@ -20,16 +22,17 @@ export class QuotaManager {
 
 	constructor() {}
 
-	init(port: number, csrf_token: string) {
+	init(port: number, csrf_token: string, use_tls: boolean = false) {
 		this.port = port;
 		this.csrf_token = csrf_token;
+		this.use_tls = use_tls;
 		this.consecutive_errors = 0;
 	}
 
 	private request<T>(path: string, body: object): Promise<T> {
 		return new Promise((resolve, reject) => {
 			const data = JSON.stringify(body);
-			const options: http.RequestOptions = {
+			const options: https.RequestOptions = {
 				hostname: '127.0.0.1',
 				port: this.port,
 				path,
@@ -40,10 +43,12 @@ export class QuotaManager {
 					'Connect-Protocol-Version': '1',
 					'X-Codeium-Csrf-Token': this.csrf_token,
 				},
+				rejectUnauthorized: false,
 				timeout: 5000,
 			};
 
-			const req = http.request(options, res => {
+			const transport = this.use_tls ? https : http;
+			const req = transport.request(options, res => {
 				let body = '';
 				res.on('data', chunk => (body += chunk));
 				res.on('end', () => {
